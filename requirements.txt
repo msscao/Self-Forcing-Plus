@@ -13,6 +13,8 @@ dashscope
 imageio-ffmpeg
 numpy==1.24.4
 wandb
+peft>=0.10.0
+tensorboard
 omegaconf
 einops
 av==13.1.0

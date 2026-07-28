@@ -9,7 +9,10 @@ from utils.misc import (
 import torch.distributed as dist
 from omegaconf import OmegaConf
 import torch
-import wandb
+try:
+    import wandb
+except ImportError:
+    wandb = None
 import time
 import os
 

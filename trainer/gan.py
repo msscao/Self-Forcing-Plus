@@ -11,7 +11,10 @@ import torch.distributed as dist
 from omegaconf import OmegaConf
 from model import GAN
 import torch
-import wandb
+try:
+    import wandb
+except ImportError:
+    wandb = None
 import time
 import os
 

@@ -5,10 +5,29 @@ same_step_across_blocks: true
 discriminator_lr_multiplier: 1.0
 last_step_only: false
 i2v: false
+flf2v: false
 num_training_frames: 21
 gc_interval: 100
 context_noise: 0
 causal: true
+
+# Total number of training steps to run before stopping (0 = run forever).
+max_steps: 0
+
+# LoRA fine-tuning (applies to generator and fake_score only;
+# real_score / high_noise_model always stay fully frozen)
+use_lora: false
+lora_rank: 32
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: ["q", "k", "v", "o", "ffn.0", "ffn.2"]
+
+# Frozen, pre-trained vertical-domain LoRA merged into the base weights of
+# generator/real_score/fake_score (and high_noise_model, if training
+# low_noise) at initialization, before any trainable LoRA is injected.
+# Leave unset (null) to skip -- e.g. when distilling from/into vanilla Wan2.2.
+domain_lora_path: null
+domain_lora_strength: 1.0
 
 ckpt_step: 0
 prompt_name: MovieGenVideoBench
@@ -18,3 +37,12 @@ num_samples: 1
 height: 480
 width: 832
 num_frames: 81
+
+# Periodic FLF2V sample-video preview during training (set preview_interval
+# to 0 to disable). Uses a fixed dataset sample and a reduced resolution so
+# it doesn't compete for memory with the (usually much larger) training shape.
+preview_interval: 0
+preview_sample_index: 0
+preview_num_frames: 21
+preview_height: 480
+preview_width: 832

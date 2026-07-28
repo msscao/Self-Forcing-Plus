@@ -12,6 +12,14 @@ def main():
     parser.add_argument('--remove-prefix', type=str, nargs='?', const="model.", default="model.", help='Prefix to remove from keys (default: "model.")')
     parser.add_argument('--to-bf16', action='store_true', help='Convert model weights to bfloat16')
     parser.add_argument('--ema', action='store_true', help='Use EMA weights')
+    parser.add_argument('--lora-only', action='store_true',
+                        help='Only extract LoRA adapter weights (keys containing "lora_"), '
+                             'dropping the frozen base weights. Use this when the checkpoint '
+                             'was trained with use_lora=true. Also strips the peft ".default" '
+                             'adapter-name segment from key names (e.g. '
+                             '"blocks.0.self_attn.q.lora_A.default.weight" -> '
+                             '"blocks.0.self_attn.q.lora_A.weight"), matching the plain '
+                             '{module}.lora_A.weight / {module}.lora_B.weight naming convention.')
     args = parser.parse_args()
     
     # Extract arguments
@@ -20,6 +28,7 @@ def main():
     prefix_to_remove = args.remove_prefix
     convert_to_bf16 = args.to_bf16
     use_ema = args.ema
+    lora_only = args.lora_only
     
     # Check if input file exists
     if not os.path.exists(input_path):
@@ -67,6 +76,26 @@ def main():
     print(f"Removed prefix '{prefix_to_remove}' from {prefix_count} keys")
     if convert_to_bf16:
         print(f"Converted {tensor_count} tensors to bfloat16")
+
+    if lora_only:
+        full_count = len(new_generator)
+        lora_generator = {}
+        for k, v in new_generator.items():
+            if "lora_" not in k:
+                continue
+            # peft's inject_adapter_in_model names the adapter "default" by
+            # default, producing keys like
+            # "blocks.0.self_attn.q.lora_A.default.weight". Strip the
+            # ".default" segment so the output matches the plain
+            # "{module}.lora_A.weight" / "{module}.lora_B.weight" convention
+            # (e.g. the one used by high_400_lora.safetensors).
+            stripped_key = k.replace(".lora_A.default.", ".lora_A.").replace(".lora_B.default.", ".lora_B.")
+            lora_generator[stripped_key] = v
+        new_generator = lora_generator
+        print(f"--lora-only: kept {len(new_generator)}/{full_count} keys containing 'lora_' "
+              f"(dropped frozen base weights, stripped '.default' adapter-name segment)")
+        if len(new_generator) == 0:
+            print("Warning: no 'lora_' keys found. Was this checkpoint actually trained with use_lora=true?")
 
     del checkpoint
     gc.collect()

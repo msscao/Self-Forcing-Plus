@@ -20,6 +20,26 @@ def fsdp_state_dict(model):
     return checkpoint
 
 
+def fsdp_load_full_state_dict(model, full_state_dict, strict=True):
+    """
+    Load a full (unsharded) state dict into an FSDP-wrapped module.
+
+    Mirrors `fsdp_state_dict`'s save path: FSDP defaults to
+    StateDictType.SHARDED_STATE_DICT after wrapping, so calling
+    `model.load_state_dict(full_state_dict)` directly (without switching to
+    FULL_STATE_DICT mode first) will fail to find/match the expected keys.
+    `rank0_only=False` here (unlike the save policy) because every rank must
+    participate in scattering the full state dict back into its local shard.
+    """
+    fsdp_fullstate_load_policy = FullStateDictConfig(
+        offload_to_cpu=True, rank0_only=False
+    )
+    with FSDP.state_dict_type(
+        model, StateDictType.FULL_STATE_DICT, fsdp_fullstate_load_policy
+    ):
+        model.load_state_dict(full_state_dict, strict=strict)
+
+
 def fsdp_wrap(module, sharding_strategy="full", mixed_precision=False, wrap_strategy="size", min_num_params=int(5e7), transformer_module=None, ignored_modules=None, cpu_offload=False):
     if mixed_precision:
         mixed_precision_policy = MixedPrecision(

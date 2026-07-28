@@ -13,6 +13,25 @@ from wan.modules.clip import CLIPModel
 from wan.modules.causal_model import CausalWanModel
 
 
+def _resolve_model_path(model_name, relative_path=""):
+    """
+    解析模型文件路径。支持 WAN_MODELS_ROOT 环境变量自定义根目录，
+    并自动回退到父目录查找共享文件（VAE/T5/CLIP/tokenizer）。
+    """
+    root = os.environ.get("WAN_MODELS_ROOT", "wan_models")
+    specific = os.path.join(root, model_name, relative_path)
+    if os.path.exists(specific):
+        return specific
+    # model_name 含 '/' 时（如 "Wan2.2-I2V-A14B/high_noise_model"），
+    # 共享文件可能在父目录，回退尝试
+    if "/" in model_name:
+        parent = model_name.split("/")[0]
+        parent_path = os.path.join(root, parent, relative_path)
+        if os.path.exists(parent_path):
+            return parent_path
+    return specific
+
+
 class WanTextEncoder(torch.nn.Module):
     def __init__(self, model_name="Wan2.1-T2V-14B") -> None:
         super().__init__()
@@ -25,12 +44,12 @@ class WanTextEncoder(torch.nn.Module):
             device=torch.device('cpu')
         ).eval().requires_grad_(False)
         self.text_encoder.load_state_dict(
-            torch.load(f"wan_models/{self.model_name}/models_t5_umt5-xxl-enc-bf16.pth",
+            torch.load(_resolve_model_path(self.model_name, "models_t5_umt5-xxl-enc-bf16.pth"),
                        map_location='cpu', weights_only=False)
         )
 
         self.tokenizer = HuggingfaceTokenizer(
-            name=f"wan_models/{self.model_name}/google/umt5-xxl/", seq_len=512, clean='whitespace')
+            name=_resolve_model_path(self.model_name, "google/umt5-xxl/"), seq_len=512, clean='whitespace')
 
     @property
     def device(self):
@@ -61,7 +80,7 @@ class WanCLIPEncoder(torch.nn.Module):
             dtype=torch.float16,
             device=torch.device('cpu'),
             checkpoint_path=os.path.join(
-                f"wan_models/{self.model_name}/",
+                _resolve_model_path(self.model_name),
                 "models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth",
             )
         )
@@ -95,7 +114,7 @@ class WanVAEWrapper(torch.nn.Module):
 
         # init model
         self.model = _video_vae(
-            pretrained_path=f"wan_models/{self.model_name}/Wan2.1_VAE.pth",
+            pretrained_path=_resolve_model_path(self.model_name, "Wan2.1_VAE.pth"),
             z_dim=16,
         ).eval().requires_grad_(False)
 
@@ -143,6 +162,62 @@ class WanVAEWrapper(torch.nn.Module):
                 ).cuda()
             ],
         )[0]
+        vae_encode_out = torch.concat([msk, vae_encode_out]).to(torch.bfloat16)
+        return [vae_encode_out]
+
+    def run_vae_encoder_flf2v(self, first_img, last_img, target_video_length=None):
+        """
+        Build the FLF2V (first-last-frame-to-video) conditioning tensor `y`.
+
+        This mirrors `run_vae_encoder` but keeps both the first AND the last
+        pixel frame instead of only the first frame. The mask marks frame 0
+        and frame `target_video_length - 1` as "given" (1) and everything in
+        between as "to be generated" (0); the VAE input places `first_img` at
+        frame 0 and `last_img` at the last frame, with all intermediate
+        frames zeroed out.
+
+        Args:
+            first_img: (3, H, W) tensor, first frame pixels normalized to [-1, 1]
+            last_img:  (3, H, W) tensor, last frame pixels normalized to [-1, 1]
+            target_video_length: number of pixel frames in the target video
+                (defaults to self.target_video_length if not given)
+        Returns:
+            A single-element list containing the concatenated
+            [mask(4ch), vae_latent(16ch)] conditioning tensor, matching the
+            output format of `run_vae_encoder`.
+        """
+        if target_video_length is None:
+            target_video_length = self.target_video_length
+
+        first_img = first_img.to(torch.bfloat16).cuda()
+        last_img = last_img.to(torch.bfloat16).cuda()
+        h, w = first_img.shape[1:]
+        lat_h = h // self.vae_stride[1]
+        lat_w = w // self.vae_stride[2]
+
+        msk = torch.ones(
+            1,
+            target_video_length,
+            lat_h,
+            lat_w,
+            device=torch.device("cuda"),
+        )
+        msk[:, 1:-1] = 0
+        msk = torch.concat([torch.repeat_interleave(msk[:, 0:1], repeats=4, dim=1), msk[:, 1:]], dim=1)
+        msk = msk.view(1, msk.shape[1] // 4, 4, lat_h, lat_w)
+        msk = msk.transpose(1, 2)[0]
+
+        middle_frames = torch.zeros(3, target_video_length - 2, h, w)
+        vae_input = torch.concat(
+            [
+                torch.nn.functional.interpolate(first_img[None].cpu(), size=(h, w), mode="bicubic").transpose(0, 1),
+                middle_frames,
+                torch.nn.functional.interpolate(last_img[None].cpu(), size=(h, w), mode="bicubic").transpose(0, 1),
+            ],
+            dim=1,
+        ).cuda()
+
+        vae_encode_out = self.encode([vae_input])[0]
         vae_encode_out = torch.concat([msk, vae_encode_out]).to(torch.bfloat16)
         return [vae_encode_out]
 
@@ -211,9 +286,9 @@ class WanDiffusionWrapper(torch.nn.Module):
 
         if is_causal:
             self.model = CausalWanModel.from_pretrained(
-                f"wan_models/{model_name}/", local_attn_size=local_attn_size, sink_size=sink_size)
+                _resolve_model_path(model_name), local_attn_size=local_attn_size, sink_size=sink_size)
         else:
-            self.model = WanModel.from_pretrained(f"wan_models/{model_name}/")
+            self.model = WanModel.from_pretrained(_resolve_model_path(model_name))
         self.model.eval()
 
         # For non-causal diffusion, all frames share the same timestep
@@ -224,8 +299,22 @@ class WanDiffusionWrapper(torch.nn.Module):
         )
         self.scheduler.set_timesteps(1000, training=True)
 
-        self.seq_len = 32760  # [1, 21, 16, 60, 104]
+        self.seq_len = 32760  # [1, 21, 16, 60, 104], kept as a fallback default
         self.post_init()
+
+    def _compute_seq_len(self, noisy_image_or_video: torch.Tensor) -> int:
+        """
+        Compute the patchified token sequence length for the given latent
+        shape, instead of relying on the hardcoded default (which assumes a
+        fixed 21x60x104 [1,21,16,60,104] latent shape). This must match
+        exactly what `assert seq_lens.max() <= seq_len` expects in
+        wan/modules/model.py and wan/modules/causal_model.py, otherwise
+        larger resolutions/frame-counts (e.g. FLF2V at 640x640x193) will
+        raise an AssertionError.
+        """
+        _, num_frame, _, h, w = noisy_image_or_video.shape
+        patch_size = self.model.patch_size
+        return num_frame * (h // patch_size[1]) * (w // patch_size[2])
 
     def enable_gradient_checkpointing(self) -> None:
         self.model.gradient_checkpointing = True
@@ -363,12 +452,13 @@ class WanDiffusionWrapper(torch.nn.Module):
             input_timestep = timestep
 
         logits = None
+        seq_len = self._compute_seq_len(noisy_image_or_video)
         # X0 prediction
         if kv_cache is not None:
             flow_pred = self.model(
                 noisy_image_or_video.permute(0, 2, 1, 3, 4),
                 t=input_timestep, context=prompt_embeds,
-                seq_len=self.seq_len,
+                seq_len=seq_len,
                 kv_cache=kv_cache,
                 crossattn_cache=crossattn_cache,
                 current_start=current_start,
@@ -381,7 +471,7 @@ class WanDiffusionWrapper(torch.nn.Module):
                 flow_pred = self.model(
                     noisy_image_or_video.permute(0, 2, 1, 3, 4),
                     t=input_timestep, context=prompt_embeds,
-                    seq_len=self.seq_len,
+                    seq_len=seq_len,
                     clean_x=clean_x.permute(0, 2, 1, 3, 4),
                     aug_t=aug_t,
                     y=y
@@ -391,7 +481,7 @@ class WanDiffusionWrapper(torch.nn.Module):
                     flow_pred, logits = self.model(
                         noisy_image_or_video.permute(0, 2, 1, 3, 4),
                         t=input_timestep, context=prompt_embeds,
-                        seq_len=self.seq_len,
+                        seq_len=seq_len,
                         classify_mode=True,
                         register_tokens=self._register_tokens,
                         cls_pred_branch=self._cls_pred_branch,
@@ -404,7 +494,7 @@ class WanDiffusionWrapper(torch.nn.Module):
                     flow_pred = self.model(
                         noisy_image_or_video.permute(0, 2, 1, 3, 4),
                         t=input_timestep, context=prompt_embeds,
-                        seq_len=self.seq_len,
+                        seq_len=seq_len,
                         y=y
                     ).permute(0, 2, 1, 3, 4)
 

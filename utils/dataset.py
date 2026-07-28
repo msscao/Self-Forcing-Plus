@@ -154,6 +154,104 @@ class ShardingLMDBDataset(Dataset):
         }
 
 
+class FLF2VLMDBDataset(Dataset):
+    """
+    Dataset for First-Last-Frame-to-Video (FLF2V) DMD distillation.
+
+    Reads sharded LMDB directories produced by
+    `input/build_lmdb_from_metadata.py`, where each shard stores 5 keys per
+    entry:
+        - first_latent: VAE latent of the first frame, (16, H', W') float16
+        - last_latent:  VAE latent of the last frame,  (16, H', W') float16
+        - first_img:    raw first frame pixels, (H, W, 3) uint8
+        - last_img:     raw last frame pixels,  (H, W, 3) uint8
+        - prompts:      text prompt, str
+
+    Unlike `ShardingLMDBDataset`, there is no ground-truth video latent
+    ("ode_latent") here: DMD distillation only needs the boundary condition
+    (first/last frame) and generates the rest of the video from noise.
+    """
+
+    def __init__(self, data_path: str, max_pair: int = int(1e8)):
+        self.envs = []
+        self.index = []
+
+        for fname in sorted(os.listdir(data_path)):
+            path = os.path.join(data_path, fname)
+            env = lmdb.open(path,
+                            readonly=True,
+                            lock=False,
+                            readahead=False,
+                            meminit=False)
+            self.envs.append(env)
+
+        self.first_latent_shape = [None] * len(self.envs)
+        self.last_latent_shape = [None] * len(self.envs)
+        self.first_img_shape = [None] * len(self.envs)
+        self.last_img_shape = [None] * len(self.envs)
+        for shard_id, env in enumerate(self.envs):
+            self.first_latent_shape[shard_id] = get_array_shape_from_lmdb(env, "first_latent")
+            self.last_latent_shape[shard_id] = get_array_shape_from_lmdb(env, "last_latent")
+            self.first_img_shape[shard_id] = get_array_shape_from_lmdb(env, "first_img")
+            self.last_img_shape[shard_id] = get_array_shape_from_lmdb(env, "last_img")
+            for local_i in range(self.first_latent_shape[shard_id][0]):
+                self.index.append((shard_id, local_i))
+
+        self.max_pair = max_pair
+
+    def __len__(self):
+        return min(len(self.index), self.max_pair)
+
+    def __getitem__(self, idx):
+        """
+        Outputs:
+            - prompts: str
+            - first_latent: Tensor (1, 16, H', W') float32, VAE latent of the first frame
+            - last_latent:  Tensor (1, 16, H', W') float32, VAE latent of the last frame
+            - first_img: Tensor (3, H, W), normalized to [-1, 1]
+            - last_img:  Tensor (3, H, W), normalized to [-1, 1]
+        """
+        shard_id, local_idx = self.index[idx]
+
+        first_latent = retrieve_row_from_lmdb(
+            self.envs[shard_id],
+            "first_latent", np.float16, local_idx,
+            shape=self.first_latent_shape[shard_id][1:]
+        )
+        last_latent = retrieve_row_from_lmdb(
+            self.envs[shard_id],
+            "last_latent", np.float16, local_idx,
+            shape=self.last_latent_shape[shard_id][1:]
+        )
+
+        prompts = retrieve_row_from_lmdb(
+            self.envs[shard_id],
+            "prompts", str, local_idx
+        )
+
+        first_img = retrieve_row_from_lmdb(
+            self.envs[shard_id],
+            "first_img", np.uint8, local_idx,
+            shape=self.first_img_shape[shard_id][1:]
+        )
+        last_img = retrieve_row_from_lmdb(
+            self.envs[shard_id],
+            "last_img", np.uint8, local_idx,
+            shape=self.last_img_shape[shard_id][1:]
+        )
+
+        first_img = TF.to_tensor(Image.fromarray(first_img)).sub_(0.5).div_(0.5)
+        last_img = TF.to_tensor(Image.fromarray(last_img)).sub_(0.5).div_(0.5)
+
+        return {
+            "prompts": prompts,
+            "first_latent": torch.tensor(first_latent, dtype=torch.float32)[None, ...],
+            "last_latent": torch.tensor(last_latent, dtype=torch.float32)[None, ...],
+            "first_img": first_img,
+            "last_img": last_img,
+        }
+
+
 class TextImagePairDataset(Dataset):
     def __init__(
         self,

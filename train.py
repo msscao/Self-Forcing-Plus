@@ -1,7 +1,6 @@
 import argparse
 import os
 from omegaconf import OmegaConf
-import wandb
 
 from trainer import DiffusionTrainer, GANTrainer, ODETrainer, ScoreDistillationTrainer
 
@@ -13,7 +12,13 @@ def main():
     parser.add_argument("--no_visualize", action="store_true")
     parser.add_argument("--logdir", type=str, default="", help="Path to the directory to save logs")
     parser.add_argument("--wandb-save-dir", type=str, default="", help="Path to the directory to save wandb logs")
-    parser.add_argument("--disable-wandb", action="store_true")
+    parser.add_argument("--disable-wandb", action="store_true",
+                        help="Disable wandb logging. Only used by the diffusion/gan/ode trainers; "
+                             "the score_distillation trainer uses TensorBoard exclusively "
+                             "(see --disable-tensorboard).")
+    parser.add_argument("--disable-tensorboard", action="store_true",
+                        help="Disable the TensorBoard SummaryWriter (loss curves / preview videos). "
+                             "Only used by the score_distillation trainer.")
 
     args = parser.parse_args()
 
@@ -29,6 +34,7 @@ def main():
     config.logdir = args.logdir
     config.wandb_save_dir = args.wandb_save_dir
     config.disable_wandb = args.disable_wandb
+    config.disable_tensorboard = args.disable_tensorboard
 
     if config.trainer == "diffusion":
         trainer = DiffusionTrainer(config)
@@ -40,7 +46,8 @@ def main():
         trainer = ScoreDistillationTrainer(config)
     trainer.train()
 
-    wandb.finish()
+    if getattr(trainer, "writer", None) is not None:
+        trainer.writer.close()
 
 
 if __name__ == "__main__":

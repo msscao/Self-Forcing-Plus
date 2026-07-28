@@ -1,18 +1,21 @@
 import gc
 import logging
 
-from utils.dataset import ShardingLMDBDataset, cycle
+from utils.dataset import ShardingLMDBDataset, FLF2VLMDBDataset, cycle
 from utils.dataset import TextDataset, TextFolderDataset
-from utils.distributed import EMA_FSDP, fsdp_wrap, fsdp_state_dict, launch_distributed_job
+from utils.distributed import EMA_FSDP, fsdp_wrap, fsdp_state_dict, fsdp_load_full_state_dict, launch_distributed_job
 from utils.misc import (
     set_seed,
     merge_dict_list
 )
 import torch.distributed as dist
+import torch.nn.functional as F
 from omegaconf import OmegaConf
 from model import CausVid, DMD, SiD
 import torch
-import wandb
+import numpy as np
+import imageio
+from tqdm import tqdm
 import time
 import os
 
@@ -34,7 +37,7 @@ class Trainer:
         self.device = torch.cuda.current_device()
         self.is_main_process = global_rank == 0
         self.causal = config.causal
-        self.disable_wandb = config.disable_wandb
+        self.disable_tensorboard = getattr(config, "disable_tensorboard", False)
 
         # use a random seed for the training
         if config.seed == 0:
@@ -44,16 +47,16 @@ class Trainer:
 
         set_seed(config.seed + global_rank)
 
-        if self.is_main_process and not self.disable_wandb:
-            wandb.login(host=config.wandb_host, key=config.wandb_key)
-            wandb.init(
-                config=OmegaConf.to_container(config, resolve=True),
-                name=config.config_name,
-                mode="online",
-                entity=config.wandb_entity,
-                project=config.wandb_project,
-                dir=config.wandb_save_dir
-            )
+        self.writer = None
+        if self.is_main_process and not self.disable_tensorboard:
+            try:
+                from torch.utils.tensorboard import SummaryWriter
+                tb_dir = os.path.join(config.logdir, "tensorboard")
+                os.makedirs(tb_dir, exist_ok=True)
+                self.writer = SummaryWriter(log_dir=tb_dir)
+            except ImportError:
+                print("Warning: tensorboard is not installed, logging will be disabled. "
+                      "Run `pip install tensorboard` to enable it.")
 
         self.output_path = config.logdir
 
@@ -108,7 +111,7 @@ class Trainer:
             )
             self.high_noise_step_list = torch.tensor(config.high_noise_step_list, dtype=torch.long)
 
-        if self.config.i2v:
+        if self.config.i2v or getattr(self.config, "flf2v", False):
             self.model.vae = self.model.vae.to(
                 device=self.device, dtype=torch.bfloat16)
 
@@ -133,7 +136,9 @@ class Trainer:
         )
 
         # Step 3: Initialize the dataloader
-        if self.config.i2v:
+        if getattr(self.config, "flf2v", False):
+            dataset = FLF2VLMDBDataset(config.data_path, max_pair=int(1e8))
+        elif self.config.i2v:
             dataset = ShardingLMDBDataset(config.data_path, max_pair=int(1e8))
         else:
             if self.config.data_type == "text_folder":
@@ -154,6 +159,7 @@ class Trainer:
 
         if dist.get_rank() == 0:
             print("DATASET SIZE %d" % len(dataset))
+        self.dataset = dataset  # kept for fixed-sample preview lookups (e.g. dataset[0])
         self.dataloader = cycle(dataloader)
 
         ##############################################################################################################
@@ -179,50 +185,65 @@ class Trainer:
 
         ##############################################################################################################
         # 7. (If resuming) Load the model and optimizer, lr_scheduler, ema's statedicts
+        #
+        # NOTE: `save()` writes a single combined file at
+        # "<logdir>/checkpoint_model_XXXXXX/model.pt" containing
+        # {"generator": ..., "critic": ..., "generator_ema": ...} (all as
+        # FULL, unsharded state dicts). `resume_ckpt` should point at that
+        # "checkpoint_model_XXXXXX" directory. Loading back into an
+        # FSDP-wrapped module requires switching to FULL_STATE_DICT mode via
+        # `fsdp_load_full_state_dict` (see utils/distributed.py) -- calling
+        # `.load_state_dict()` directly while FSDP defaults to
+        # SHARDED_STATE_DICT would fail to match keys.
+        #
+        # This also transparently supports LoRA runs (use_lora=true): peft's
+        # `inject_adapter_in_model` only adds `lora_A`/`lora_B` parameters
+        # alongside the existing base weights without restructuring the
+        # module tree, so the full state dict's key names are unaffected --
+        # the same strict=True load works whether or not LoRA is enabled.
+        # Only resume from the FULL checkpoint (this "model.pt"), never from
+        # a `--lora-only` exported file (convert_checkpoint.py) -- that one
+        # is stripped down for deployment/inference only and is missing all
+        # the frozen base weights strict loading would need.
         if getattr(config, "resume_ckpt", False):
             print(f"Resuming training from {config.resume_ckpt}")
-            
+
             # Set resume step
             if getattr(config, "resume_step", False):
                 self.step = config.resume_step
                 print(f"Resuming from step {self.step}")
 
-            # Load generator_ema checkpoint (if exists)
-            generator_ema_path = os.path.join(config.resume_ckpt, "generator_ema.pt")
-            if os.path.exists(generator_ema_path):
-                # Initialize EMA if not already initialized (needed for loading state)
-                if self.generator_ema is None and self.ema_weight > 0.0:
-                    print("Initializing EMA for resume...")
-                    generator_state_dict = torch.load(generator_ema_path, map_location="cpu")
-                    # FSDP will automatically handle dtype conversion
-                    self.model.generator.load_state_dict(generator_state_dict, strict=True)
-                    self.generator_ema = EMA_FSDP(self.model.generator, decay=self.ema_weight)
-                    print("Generator EMA checkpoint loaded successfully")
+            checkpoint_path = os.path.join(config.resume_ckpt, "model.pt")
+            if not os.path.exists(checkpoint_path):
+                print(f"Warning: checkpoint not found at {checkpoint_path}, skipping resume")
             else:
-                print(f"Info: Generator EMA checkpoint not found at {generator_ema_path}")
-            
-            # Load generator checkpoint
-            generator_path = os.path.join(config.resume_ckpt, "generator.pt")
-            if os.path.exists(generator_path):
-                print(f"Loading generator from {generator_path}")
-                generator_state_dict = torch.load(generator_path, map_location="cpu")
-                # FSDP will automatically handle dtype conversion
-                self.model.generator.load_state_dict(generator_state_dict, strict=True)
-                print("Generator checkpoint loaded successfully")
-            else:
-                print(f"Warning: Generator checkpoint not found at {generator_path}")
-            
-            # Load critic checkpoint
-            critic_path = os.path.join(config.resume_ckpt, "critic.pt")
-            if os.path.exists(critic_path):
-                print(f"Loading critic from {critic_path}")
-                critic_state_dict = torch.load(critic_path, map_location="cpu")
-                # FSDP will automatically handle dtype conversion
-                self.model.fake_score.load_state_dict(critic_state_dict, strict=True)
-                print("Critic checkpoint loaded successfully")
-            else:
-                print(f"Warning: Critic checkpoint not found at {critic_path}")
-        
+                print(f"Loading checkpoint from {checkpoint_path}")
+                checkpoint = torch.load(checkpoint_path, map_location="cpu")
+
+                if "generator" in checkpoint:
+                    fsdp_load_full_state_dict(self.model.generator, checkpoint["generator"], strict=True)
+                    print("Generator checkpoint loaded successfully")
+                else:
+                    print("Warning: 'generator' key not found in checkpoint")
+
+                if "critic" in checkpoint:
+                    fsdp_load_full_state_dict(self.model.fake_score, checkpoint["critic"], strict=True)
+                    print("Critic checkpoint loaded successfully")
+                else:
+                    print("Warning: 'critic' key not found in checkpoint")
+
+                if "generator_ema" in checkpoint:
+                    if self.generator_ema is None and self.ema_weight > 0.0:
+                        print("Initializing EMA for resume...")
+                        self.generator_ema = EMA_FSDP(self.model.generator, decay=self.ema_weight)
+                    if self.generator_ema is not None:
+                        self.generator_ema.load_state_dict(checkpoint["generator_ema"])
+                        print("Generator EMA checkpoint loaded successfully")
+                else:
+                    print("Info: 'generator_ema' key not found in checkpoint (this is expected if "
+                          "ema_weight <= 0 or the checkpoint was saved before ema_start_step)")
+
+                del checkpoint
 
         ##############################################################################################################
 
@@ -233,6 +254,21 @@ class Trainer:
         self.max_grad_norm_generator = getattr(config, "max_grad_norm_generator", 10.0)
         self.max_grad_norm_critic = getattr(config, "max_grad_norm_critic", 10.0)
         self.previous_time = None
+
+        # Total number of training steps to run before stopping. 0 (default)
+        # means run forever (the original behavior). Setting this also
+        # enables a tqdm progress bar over the remaining steps in train().
+        self.max_steps = getattr(config, "max_steps", 0)
+
+        # Periodic sample-video preview (FLF2V only for now). Uses a fixed
+        # sample from the training dataset (index `preview_sample_index`) and
+        # a reduced resolution/frame-count so it doesn't compete for memory
+        # with the (much larger) FLF2V training shape.
+        self.preview_interval = getattr(config, "preview_interval", 0)
+        self.preview_sample_index = getattr(config, "preview_sample_index", 0)
+        self.preview_num_frames = getattr(config, "preview_num_frames", 21)
+        self.preview_height = getattr(config, "preview_height", 480)
+        self.preview_width = getattr(config, "preview_width", 832)
 
     def save(self):
         print("Start gathering distributed model states...")
@@ -269,7 +305,12 @@ class Trainer:
 
         # Step 1: Get the next batch of text prompts
         text_prompts = batch["prompts"]
-        if self.config.i2v:
+        flf2v = getattr(self.config, "flf2v", False)
+        if flf2v:
+            clean_latent = None
+            image_latent = batch["first_latent"].to(
+                device=self.device, dtype=self.dtype)
+        elif self.config.i2v:
             clean_latent = None
             image_latent = batch["ode_latent"][:, -1][:, 0:1, ].to(
                 device=self.device, dtype=self.dtype)
@@ -295,7 +336,12 @@ class Trainer:
             else:
                 unconditional_dict = self.unconditional_dict
 
-            if self.config.i2v:
+            if flf2v:
+                first_img = batch["first_img"].to(self.device).squeeze(0)
+                last_img = batch["last_img"].to(self.device).squeeze(0)
+                y = self.model.vae.run_vae_encoder_flf2v(
+                    first_img, last_img, target_video_length=self.config.num_frames)
+            elif self.config.i2v:
                 img = batch["img"].to(self.device).squeeze(0)
                 y = self.model.vae.run_vae_encoder(img)
             else:
@@ -344,7 +390,7 @@ class Trainer:
                 conditional_dict=conditional_dict,
                 unconditional_dict=unconditional_dict,
                 clean_latent=clean_latent,
-                initial_latent=image_latent if self.config.i2v else None,
+                initial_latent=image_latent if (self.config.i2v or flf2v) else None,
                 y=y
             )
 
@@ -367,7 +413,7 @@ class Trainer:
             conditional_dict=conditional_dict,
             unconditional_dict=unconditional_dict,
             clean_latent=clean_latent,
-            initial_latent=image_latent if self.config.i2v else None,
+            initial_latent=image_latent if (self.config.i2v or flf2v) else None,
             y=y
         )
 
@@ -379,6 +425,142 @@ class Trainer:
                                 "critic_grad_norm": critic_grad_norm})
 
         return critic_log_dict
+
+    @torch.no_grad()
+    def run_flf2v_preview(self):
+        """
+        Periodically generate a short preview video from a fixed FLF2V sample
+        using the generator as it currently stands (LoRA weights included),
+        and save it to disk / TensorBoard.
+
+        This reuses the exact same backward-simulation machinery used during
+        training (`SelfForcingModel._run_generator` -> the cached
+        `BidirectionalTrainingPipeline.inference_with_trajectory`), so the
+        preview faithfully reflects what the student model (with its current
+        few-step `denoising_step_list` schedule) would actually produce at
+        inference time -- not a full 50-step teacher-style diffusion.
+
+        To keep this cheap relative to the (much larger) FLF2V training
+        shape, it runs at a reduced `preview_height/width/num_frames`
+        (configurable, defaults to 480x832x21) rather than the full training
+        resolution.
+
+        Must be called on ALL ranks (not just rank 0): `self.model.generator`
+        is FSDP-wrapped and requires every rank to execute the same sequence
+        of forward calls in lockstep. Only rank 0 decodes/saves the result.
+        """
+        flf2v = getattr(self.config, "flf2v", False)
+        if not flf2v:
+            return
+
+        # Fix the RNG state for the duration of the preview so that the
+        # *only* thing that changes between successive previews (step 100
+        # vs step 200 vs ...) is the model's weights -- not a fresh random
+        # noise draw each time. `_run_generator` (model/base.py) samples its
+        # initial noise via plain `torch.randn(...)` with no seed argument,
+        # so without this the preview would be uncomparable across steps
+        # (any visual difference could just be a different random seed,
+        # not evidence of learning).
+        rng_state = torch.cuda.get_rng_state(self.device)
+        torch.cuda.manual_seed(getattr(self.config, "preview_seed", 42))
+
+        sample = self.dataset[self.preview_sample_index]
+        prompt = sample["prompts"]
+
+        # sample["first_img"]/["last_img"] are (3, H, W) tensors in [-1, 1]
+        # at the *training* resolution; resize down to the preview resolution.
+        first_img = F.interpolate(
+            sample["first_img"][None], size=(self.preview_height, self.preview_width),
+            mode="bicubic", align_corners=False
+        )[0]
+        last_img = F.interpolate(
+            sample["last_img"][None], size=(self.preview_height, self.preview_width),
+            mode="bicubic", align_corners=False
+        )[0]
+
+        y = self.model.vae.run_vae_encoder_flf2v(
+            first_img.to(self.device), last_img.to(self.device),
+            target_video_length=self.preview_num_frames,
+        )
+        lat_f = 1 + (self.preview_num_frames - 1) // 4
+        lat_h = self.preview_height // 8
+        lat_w = self.preview_width // 8
+        preview_shape = [1, lat_f, 16, lat_h, lat_w]
+
+        conditional_dict = self.model.text_encoder(text_prompts=[prompt])
+
+        if self.config.training_target == "low_noise":
+            # low_noise's _run_generator reads noise from self.model.x_bound,
+            # which is only populated by running the frozen high_noise_model
+            # first (same as in fwdbwd_one_step).
+            noise = torch.randn(preview_shape, device=self.model.device, dtype=self.model.dtype)
+            noisy_image_or_video = noise
+            for index, current_timestep in enumerate(self.high_noise_step_list):
+                timestep_id = 1000 - torch.ones(
+                    noise.shape[:2], device=noise.device, dtype=torch.int64
+                ) * current_timestep
+                _, noisy_image_or_video = self.model.high_noise_model(
+                    noisy_image_or_video=noisy_image_or_video,
+                    conditional_dict=conditional_dict,
+                    timestep_id=timestep_id,
+                    y=y,
+                )
+                if index != len(self.high_noise_step_list) - 1:
+                    next_timestep_id = 1000 - self.high_noise_step_list[index + 1] * torch.ones(
+                        noise.shape[:2], dtype=torch.long, device=noise.device
+                    )
+                    noisy_image_or_video = self.model.scheduler.add_noise_high(
+                        noisy_image_or_video.flatten(0, 1),
+                        torch.randn_like(noisy_image_or_video.flatten(0, 1)),
+                        next_timestep_id.flatten(0, 1),
+                        self.model.high_noise_model.timestep_bound
+                    ).unflatten(0, noisy_image_or_video.shape[:2])
+            self.model.x_bound = noisy_image_or_video
+
+        # Temporarily override num_training_frames: for FLF2V, _run_generator
+        # always generates exactly `self.model.num_training_frames` latent
+        # frames (see model/base.py), so we shrink it to match the preview's
+        # (much smaller) latent frame count for the duration of this call.
+        original_num_training_frames = self.model.num_training_frames
+        self.model.num_training_frames = lat_f
+        try:
+            _, pred_video, _, _ = self.model._run_generator(
+                image_or_video_shape=preview_shape,
+                conditional_dict=conditional_dict,
+                initial_latent=None,
+                y=y,
+            )
+        finally:
+            self.model.num_training_frames = original_num_training_frames
+
+        if self.is_main_process:
+            video = self.model.vae.decode_to_pixel(pred_video.to(torch.bfloat16))
+            video = (video * 0.5 + 0.5).clamp(0, 1)
+            video_np = (video[0].float().permute(0, 2, 3, 1).cpu().numpy() * 255.0).astype(np.uint8)
+
+            preview_dir = os.path.join(self.output_path, "previews")
+            os.makedirs(preview_dir, exist_ok=True)
+            output_path = os.path.join(preview_dir, f"step_{self.step:06d}.mp4")
+            try:
+                imageio.mimwrite(output_path, video_np, fps=16, codec="libx264", quality=8)
+                print(f"[preview] saved {output_path}")
+            except Exception as e:
+                print(f"[preview] failed to write video: {e}")
+
+            if self.writer is not None:
+                # add_video needs `moviepy`; skip gracefully if unavailable
+                # rather than crashing the training loop over a preview.
+                try:
+                    video_thwc = torch.from_numpy(video_np)[None]  # (1, T, H, W, C)
+                    video_tensor = video_thwc.permute(0, 1, 4, 2, 3).float() / 255.0  # (1, T, C, H, W)
+                    self.writer.add_video("preview/flf2v", video_tensor, self.step, fps=16)
+                except Exception as e:
+                    print(f"[preview] failed to log video to tensorboard: {e}")
+
+        # Restore the RNG state so the fixed preview seed doesn't perturb
+        # the main training loop's randomness (noise sampling, dataloader
+        # shuffling, etc.) for subsequent steps.
+        torch.cuda.set_rng_state(rng_state, self.device)
 
     def generate_video(self, pipeline, prompts, image=None):
         batch_size = len(prompts)
@@ -413,9 +595,26 @@ class Trainer:
     def train(self):
         start_step = self.step
 
+        # tqdm progress bar over the remaining steps (main process only, to
+        # avoid N interleaved bars across ranks). If max_steps is unset (0),
+        # there's no known total, so tqdm just shows elapsed steps / rate
+        # without an ETA -- pass total=None for that case.
+        total_steps = self.max_steps if self.max_steps > 0 else None
+        pbar = None
+        if self.is_main_process:
+            pbar = tqdm(
+                total=total_steps,
+                initial=self.step,
+                desc="training",
+                dynamic_ncols=True,
+            )
+
         while True:
-            if self.is_main_process:
-                print(f"training step {self.step} ...")
+            if self.max_steps > 0 and self.step >= self.max_steps:
+                if self.is_main_process:
+                    tqdm.write(f"Reached max_steps={self.max_steps}, stopping.")
+                break
+
             TRAIN_GENERATOR = self.step % self.config.dfake_gen_update_ratio == 0
 
             # Train the generator
@@ -453,7 +652,17 @@ class Trainer:
                 self.save()
                 torch.cuda.empty_cache()
 
+            # Periodic FLF2V sample-video preview. Must run on all ranks
+            # (FSDP forward requires lockstep), so it sits outside any
+            # `is_main_process` guard; only the actual video encode/save
+            # inside run_flf2v_preview is rank-0-only.
+            if self.preview_interval > 0 and (self.step - start_step) > 0 and self.step % self.preview_interval == 0:
+                torch.cuda.empty_cache()
+                self.run_flf2v_preview()
+                torch.cuda.empty_cache()
+
             # Logging
+            postfix = {}
             if self.is_main_process:
                 wandb_loss_dict = {}
                 if TRAIN_GENERATOR:
@@ -472,8 +681,16 @@ class Trainer:
                     }
                 )
 
-                if not self.disable_wandb:
-                    wandb.log(wandb_loss_dict, step=self.step)
+                if self.writer is not None:
+                    for key, value in wandb_loss_dict.items():
+                        self.writer.add_scalar(f"train/{key}", value, self.step)
+
+                # Keep the tqdm postfix short: just the two losses that are
+                # always present every step.
+                postfix = {
+                    "gen_loss": f"{wandb_loss_dict.get('generator_loss', float('nan')):.4g}" if TRAIN_GENERATOR else "-",
+                    "critic_loss": f"{wandb_loss_dict['critic_loss']:.4g}",
+                }
 
             if self.step % self.config.gc_interval == 0:
                 if dist.get_rank() == 0:
@@ -486,6 +703,15 @@ class Trainer:
                 if self.previous_time is None:
                     self.previous_time = current_time
                 else:
-                    if not self.disable_wandb:
-                        wandb.log({"per iteration time": current_time - self.previous_time}, step=self.step)
+                    iter_time = current_time - self.previous_time
+                    if self.writer is not None:
+                        self.writer.add_scalar(
+                            "train/per_iteration_time", iter_time, self.step)
+                    postfix["s/it"] = f"{iter_time:.1f}"
                     self.previous_time = current_time
+
+                pbar.set_postfix(postfix)
+                pbar.update(1)
+
+        if pbar is not None:
+            pbar.close()
