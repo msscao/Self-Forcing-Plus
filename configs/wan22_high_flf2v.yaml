@@ -1,6 +1,11 @@
 flf2v: true
 i2v: false
 training_target: high_noise
+# Root directory that contains the Wan model folders. train.py exports
+# this to os.environ["WAN_MODELS_ROOT"] before any model is loaded, and
+# utils/wan_wrapper.py::_resolve_model_path prepends it to real_name /
+# fake_name / generator_name below.
+wan_models_root: /efs/jinggcao/model_cache
 generator_fsdp_wrap_strategy: size
 real_score_fsdp_wrap_strategy: size
 fake_score_fsdp_wrap_strategy: size
@@ -10,7 +15,7 @@ generator_name: Wan2.2-I2V-A14B/high_noise_model
 generator_type: bidirectional
 text_encoder_fsdp_wrap_strategy: size
 image_encoder_fsdp_wrap_strategy: size
-text_encoder_cpu_offload: true
+text_encoder_cpu_offload: false
 denoising_step_list:
 - 1000
 - 750
@@ -24,8 +29,8 @@ denoising_loss_type: flow
 mixed_precision: true
 seed: 0
 sharding_strategy: full
-lr: 2.0e-06
-lr_critic: 4.0e-07
+lr: 1.0e-04
+lr_critic: 4.0e-05
 beta1: 0.0
 beta2: 0.999
 beta1_critic: 0.0
@@ -38,9 +43,9 @@ ema_weight: 0.99
 ema_start_step: 200
 total_batch_size: 8
 log_iters: 100
-max_steps: 3000
+max_steps: 5000
 negative_prompt: '色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走'
-dfake_gen_update_ratio: 5
+dfake_gen_update_ratio: 3
 # 193 pixel frames -> VAE latent frames = 1 + (193 - 1) // 4 = 49 (vae_stride = (4, 8, 8))
 # 640 / 8 = 80 for both height and width
 num_frames: 193
@@ -54,6 +59,14 @@ image_or_video_shape:
 distribution_loss: dmd
 trainer: score_distillation
 gradient_checkpointing: true
+# Per PROFILING_REPORT.md: on H200 (143GB/card) this config's backward-pass
+# peak was ~79.8GB with reserved topping out at ~99GB, leaving ~44GB
+# headroom vs the 143GB card limit. If you want to trade some of that
+# headroom for speed, try lowering this (e.g. 0.5 checkpoints only every
+# other block, skipping backward recompute for the rest). Keep at 1.0
+# (checkpoint everything) if you're on a smaller-memory GPU (e.g. H20/95GB,
+# see MEMORY_ANALYSIS.md) where the full checkpointing is needed to avoid OOM.
+# gradient_checkpointing_ratio: 0.5
 num_frame_per_block: 1
 load_raw_video: false
 model_kwargs:
@@ -71,8 +84,8 @@ model_kwargs:
 # (Note: q/k/v/o here match BOTH self_attn.* and cross_attn.* via peft's
 # suffix matching, which is what we want.)
 use_lora: true
-lora_rank: 32
-lora_alpha: 32
+lora_rank: 128
+lora_alpha: 128
 lora_dropout: 0.0
 lora_target_modules: ["q", "k", "v", "o", "ffn.0", "ffn.2", "text_embedding.0", "text_embedding.2", "time_embedding.0", "time_embedding.2", "time_projection.1"]
 
@@ -82,7 +95,7 @@ lora_target_modules: ["q", "k", "v", "o", "ffn.0", "ffn.2", "text_embedding.0", 
 # trainable DMD-LoRA above is injected. This ensures the teacher (real_score)
 # actually reflects our domain instead of scoring against a vanilla Wan2.2
 # model that has never seen this data distribution.
-domain_lora_path: /group/40006/jinggcao/code/LightX2V/models/our_lora/sft/high_noise/sft_high_juntao2660_lora.safetensors
+domain_lora_path: /efs/jinggcao/model_cache/lora_sft/sft_high_juntao2660_lora.safetensors
 domain_lora_strength: 0.5
 
 # Periodic FLF2V preview at a much smaller resolution (avoids competing for
@@ -95,3 +108,25 @@ preview_sample_index: 0
 preview_num_frames: 21
 preview_height: 480
 preview_width: 480
+
+# Teacher-vs-student comparison preview. When on, each preview step also
+# runs the frozen teacher (`real_score` with the domain LoRA already
+# merged in) through a standard multi-step CFG flow-matching schedule
+# from t=1000 down to `boundary_step`, using the *same* initial noise /
+# first-last-frame conditioning / prompt as the student. Two mp4 files
+# (`step_XXXXXX_student.mp4` and `step_XXXXXX_teacher.mp4`) are written
+# into `<logdir>/previews/`, and both are also logged to wandb /
+# tensorboard. This is the fastest way to eyeball whether the student's
+# high_noise output is tracking the teacher's distribution during training.
+enable_teacher_preview: true
+teacher_preview_steps: 100
+# Defaults to `guidance_scale` above (3.5) if unset.
+# teacher_preview_guidance_scale: 3.5
+
+# Wandb settings. Leave the placeholders in place to silently skip wandb
+# login (relies on wandb env vars / ~/.netrc / anonymous mode) but still
+# init a wandb run so scalars + video previews get logged.
+wandb_host: WANDB_HOST
+wandb_key: WANDB_KEY
+wandb_entity: WANDB_ENTITY
+wandb_project: self-forcing-plus-flf2v-high

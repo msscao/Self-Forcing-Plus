@@ -38,7 +38,8 @@ class ODERegression(BaseModel):
         if self.independent_first_frame:
             self.generator.model.independent_first_frame = True
         if args.gradient_checkpointing:
-            self.generator.enable_gradient_checkpointing()
+            self.generator.enable_gradient_checkpointing(
+                ratio=getattr(args, "gradient_checkpointing_ratio", 1.0))
 
         # Step 2: Initialize all hyperparameters
         self.timestep_shift = getattr(args, "timestep_shift", 1.0)

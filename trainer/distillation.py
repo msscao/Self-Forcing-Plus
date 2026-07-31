@@ -18,6 +18,10 @@ import imageio
 from tqdm import tqdm
 import time
 import os
+try:
+    import wandb
+except ImportError:
+    wandb = None
 
 
 class Trainer:
@@ -38,6 +42,7 @@ class Trainer:
         self.is_main_process = global_rank == 0
         self.causal = config.causal
         self.disable_tensorboard = getattr(config, "disable_tensorboard", False)
+        self.disable_wandb = getattr(config, "disable_wandb", False)
 
         # use a random seed for the training
         if config.seed == 0:
@@ -57,6 +62,44 @@ class Trainer:
             except ImportError:
                 print("Warning: tensorboard is not installed, logging will be disabled. "
                       "Run `pip install tensorboard` to enable it.")
+
+        # Wandb initialization. Kept off when either (a) the user passed
+        # --disable-wandb, or (b) the `wandb` package isn't available, or
+        # (c) the config still uses the placeholder WANDB_* values from
+        # the defaults (in which case wandb.login would fail on garbage
+        # credentials). Login is best-effort: if host/key are unset we let
+        # wandb pick up its own env vars / ~/.netrc instead.
+        self.wandb_enabled = False
+        if self.is_main_process and not self.disable_wandb and wandb is not None:
+            try:
+                wandb_host = getattr(config, "wandb_host", None)
+                wandb_key = getattr(config, "wandb_key", None)
+                if (wandb_host and wandb_host != "WANDB_HOST"
+                        and wandb_key and wandb_key != "WANDB_KEY"):
+                    wandb.login(host=wandb_host, key=wandb_key)
+
+                wandb_entity = getattr(config, "wandb_entity", None)
+                wandb_entity = wandb_entity if wandb_entity and wandb_entity != "WANDB_ENTITY" else None
+                wandb_project = getattr(config, "wandb_project", None)
+                wandb_project = wandb_project if wandb_project and wandb_project != "WANDB_PROJECT" else "self-forcing-plus"
+
+                wandb_save_dir = getattr(config, "wandb_save_dir", "") or config.logdir or None
+                if wandb_save_dir:
+                    os.makedirs(wandb_save_dir, exist_ok=True)
+
+                wandb.init(
+                    config=OmegaConf.to_container(config, resolve=True),
+                    name=config.config_name,
+                    mode="online",
+                    entity=wandb_entity,
+                    project=wandb_project,
+                    dir=wandb_save_dir,
+                )
+                self.wandb_enabled = True
+                print(f"[wandb] initialized (project={wandb_project}, run={config.config_name})")
+            except Exception as e:
+                print(f"[wandb] init failed, falling back to tensorboard-only logging: {e}")
+                self.wandb_enabled = False
 
         self.output_path = config.logdir
 
@@ -270,6 +313,22 @@ class Trainer:
         self.preview_height = getattr(config, "preview_height", 480)
         self.preview_width = getattr(config, "preview_width", 832)
 
+        # Teacher-vs-student comparison preview. When enabled (default: on
+        # for high_noise training), each preview step will additionally run
+        # the frozen teacher (`real_score`) through the same first/last-frame
+        # + noise + prompt and save its high_noise-stage output alongside
+        # the student's, so you can visually verify that the student is
+        # tracking the teacher's distribution as training progresses.
+        # `teacher_preview_steps` controls how many DDIM-style flow-matching
+        # steps the teacher takes to reach `boundary_step` (10 is usually
+        # plenty for a quick sanity check at 480x480x21 latent frames).
+        self.enable_teacher_preview = getattr(config, "enable_teacher_preview", True)
+        self.teacher_preview_steps = getattr(config, "teacher_preview_steps", 10)
+        self.teacher_preview_guidance_scale = getattr(
+            config, "teacher_preview_guidance_scale",
+            getattr(config, "guidance_scale", 3.5),
+        )
+
     def save(self):
         print("Start gathering distributed model states...")
         generator_state_dict = fsdp_state_dict(
@@ -394,8 +453,6 @@ class Trainer:
                 y=y
             )
 
-            torch.cuda.empty_cache()
-
             generator_loss.backward()
             generator_grad_norm = self.model.generator.clip_grad_norm_(
                 self.max_grad_norm_generator)
@@ -516,6 +573,22 @@ class Trainer:
                         self.model.high_noise_model.timestep_bound
                     ).unflatten(0, noisy_image_or_video.shape[:2])
             self.model.x_bound = noisy_image_or_video
+            # For low_noise, `_run_generator` reads its starting point from
+            # `self.model.x_bound` (not from `torch.randn`, see
+            # model/base.py::_run_generator), so the "shared noise" used by
+            # both student and teacher previews below IS this x_bound --
+            # do NOT clobber it with None (that used to be a bug: it made
+            # `_run_generator` crash with `AttributeError: 'NoneType' object
+            # has no attribute 'to'` on the next line down).
+            preview_noise = self.model.x_bound
+        else:
+            # For high_noise, `_run_generator` draws a fresh `torch.randn`
+            # (model/base.py) instead of reading `self.model.x_bound`, so we
+            # reset it to None here to guarantee no stale value leaks in,
+            # and cache the noise ourselves so the teacher preview below can
+            # share the exact same starting point as the student.
+            self.model.x_bound = None
+            preview_noise = torch.randn(preview_shape, device=self.model.device, dtype=self.model.dtype)
 
         # Temporarily override num_training_frames: for FLF2V, _run_generator
         # always generates exactly `self.model.num_training_frames` latent
@@ -524,43 +597,186 @@ class Trainer:
         original_num_training_frames = self.model.num_training_frames
         self.model.num_training_frames = lat_f
         try:
-            _, pred_video, _, _ = self.model._run_generator(
-                image_or_video_shape=preview_shape,
-                conditional_dict=conditional_dict,
-                initial_latent=None,
-                y=y,
-            )
+            # Monkey-patch torch.randn *inside* _run_generator so it picks
+            # up our fixed preview noise instead of drawing a fresh one.
+            # This keeps the change local (no signature changes to
+            # SelfForcingModel._run_generator) while still guaranteeing
+            # student and teacher previews share identical initial noise.
+            _real_randn = torch.randn
+            _shape_ref = tuple(preview_shape)
+
+            def _fixed_randn(*args, **kwargs):
+                # `torch.randn(shape, device=..., dtype=...)` is called
+                # from _run_generator with the exact preview_shape; match
+                # on shape and return our cached noise, otherwise fall
+                # through to the real randn.
+                if len(args) == 1 and tuple(args[0]) == _shape_ref:
+                    return preview_noise
+                if len(args) > 1 and tuple(args) == _shape_ref:
+                    return preview_noise
+                return _real_randn(*args, **kwargs)
+
+            torch.randn = _fixed_randn
+            try:
+                _, student_pred, _, _ = self.model._run_generator(
+                    image_or_video_shape=preview_shape,
+                    conditional_dict=conditional_dict,
+                    initial_latent=None,
+                    y=y,
+                )
+            finally:
+                torch.randn = _real_randn
         finally:
             self.model.num_training_frames = original_num_training_frames
 
-        if self.is_main_process:
-            video = self.model.vae.decode_to_pixel(pred_video.to(torch.bfloat16))
-            video = (video * 0.5 + 0.5).clamp(0, 1)
-            video_np = (video[0].float().permute(0, 2, 3, 1).cpu().numpy() * 255.0).astype(np.uint8)
+        # ---- Teacher preview: multi-step flow matching with real_score ----
+        # (high_noise stage only, from t=1000 down to `boundary_step`)
+        teacher_pred = None
+        if self.enable_teacher_preview and self.config.training_target == "high_noise":
+            teacher_pred = self._run_teacher_preview_high_noise(
+                noise=preview_noise,
+                conditional_dict=conditional_dict,
+                y=y,
+                num_steps=self.teacher_preview_steps,
+                guidance_scale=self.teacher_preview_guidance_scale,
+            )
 
+        if self.is_main_process:
             preview_dir = os.path.join(self.output_path, "previews")
             os.makedirs(preview_dir, exist_ok=True)
-            output_path = os.path.join(preview_dir, f"step_{self.step:06d}.mp4")
-            try:
-                imageio.mimwrite(output_path, video_np, fps=16, codec="libx264", quality=8)
-                print(f"[preview] saved {output_path}")
-            except Exception as e:
-                print(f"[preview] failed to write video: {e}")
 
-            if self.writer is not None:
-                # add_video needs `moviepy`; skip gracefully if unavailable
-                # rather than crashing the training loop over a preview.
+            def _decode_and_save(latent, tag):
+                video = self.model.vae.decode_to_pixel(latent.to(torch.bfloat16))
+                video = (video * 0.5 + 0.5).clamp(0, 1)
+                video_np = (video[0].float().permute(0, 2, 3, 1).cpu().numpy() * 255.0).astype(np.uint8)
+
+                output_path = os.path.join(preview_dir, f"step_{self.step:06d}_{tag}.mp4")
                 try:
-                    video_thwc = torch.from_numpy(video_np)[None]  # (1, T, H, W, C)
-                    video_tensor = video_thwc.permute(0, 1, 4, 2, 3).float() / 255.0  # (1, T, C, H, W)
-                    self.writer.add_video("preview/flf2v", video_tensor, self.step, fps=16)
+                    imageio.mimwrite(output_path, video_np, fps=16, codec="libx264", quality=8)
+                    print(f"[preview] saved {output_path}")
                 except Exception as e:
-                    print(f"[preview] failed to log video to tensorboard: {e}")
+                    print(f"[preview] failed to write {tag} video: {e}")
+
+                if self.writer is not None:
+                    try:
+                        video_thwc = torch.from_numpy(video_np)[None]  # (1, T, H, W, C)
+                        video_tensor = video_thwc.permute(0, 1, 4, 2, 3).float() / 255.0  # (1, T, C, H, W)
+                        self.writer.add_video(f"preview/{tag}", video_tensor, self.step, fps=16)
+                    except Exception as e:
+                        print(f"[preview] failed to log {tag} video to tensorboard: {e}")
+
+                if self.wandb_enabled and wandb is not None:
+                    try:
+                        # wandb.Video expects (T, C, H, W) uint8 or a filepath.
+                        wandb.log({f"preview/{tag}": wandb.Video(output_path, caption=f"{tag}@step{self.step}", fps=16, format="mp4")}, step=self.step)
+                    except Exception as e:
+                        print(f"[preview] failed to log {tag} video to wandb: {e}")
+
+                return video_np
+
+            _decode_and_save(student_pred, "student")
+            if teacher_pred is not None:
+                _decode_and_save(teacher_pred, "teacher")
 
         # Restore the RNG state so the fixed preview seed doesn't perturb
         # the main training loop's randomness (noise sampling, dataloader
         # shuffling, etc.) for subsequent steps.
         torch.cuda.set_rng_state(rng_state, self.device)
+
+    @torch.no_grad()
+    def _run_teacher_preview_high_noise(self, noise, conditional_dict, y,
+                                        num_steps, guidance_scale):
+        """
+        Multi-step CFG flow-matching denoising with the *frozen* teacher
+        (`real_score`, FSDP-wrapped) from t=1000 down to `boundary_step`.
+
+        This mirrors the high_noise half of `scripts/verify_teacher_lora.py`
+        but uses the training-time FSDP-wrapped real_score module directly,
+        so we don't need to reload the model on disk. The output latent is
+        the teacher's estimate of `x_bound` (i.e. the same handoff point
+        that the student is being distilled to produce in one/two steps),
+        which is what makes it directly comparable to the student's
+        `_run_generator` output.
+        """
+        real_score = self.model.real_score
+        # `real_score` is FSDP-wrapped; the underlying WanDiffusionWrapper
+        # (with the timestep_bound / scheduler attributes we need) lives at
+        # `.module`. FSDP does forward-proxy unknown attribute lookups, but
+        # going through `.module` directly is unambiguous.
+        real_score_inner = real_score.module if hasattr(real_score, "module") else real_score
+
+        # Set up a dedicated sampling schedule (do NOT clobber the training
+        # scheduler's num_train_timestep grid, which other code assumes has
+        # length 1000).
+        from utils.scheduler import FlowMatchScheduler
+        sampling_scheduler = FlowMatchScheduler(
+            shift=getattr(self.config, "timestep_shift", 5.0),
+            sigma_min=0.0,
+            extra_one_step=True,
+        )
+        sampling_scheduler.set_timesteps(num_steps, training=False)
+        sampling_scheduler.timesteps = sampling_scheduler.timesteps.to(self.device)
+        sampling_scheduler.sigmas = sampling_scheduler.sigmas.to(self.device)
+
+        # Cache negative prompt for CFG on the same batch/frame layout
+        if not getattr(self, "_teacher_uncond_dict", None):
+            self._teacher_uncond_dict = self.model.text_encoder(
+                text_prompts=[self.config.negative_prompt] * 1
+            )
+            self._teacher_uncond_dict = {k: v.detach() for k, v in self._teacher_uncond_dict.items()}
+        unconditional_dict = self._teacher_uncond_dict
+
+        # Figure out which sampling-step index corresponds to boundary_step
+        # (mapped through timestep_shift) -- teacher stops there in the
+        # high_noise stage, matching how x_bound is defined.
+        boundary_bound = real_score_inner.timestep_bound.to(self.device)
+        boundary_idx = torch.argmin((sampling_scheduler.timesteps - boundary_bound).abs()).item()
+
+        latents = noise.clone()
+        num_frame = latents.shape[1]
+        for i in range(boundary_idx + 1):
+            # Match the timestep_id convention used elsewhere in this file
+            # (see fwdbwd_one_step): timestep_id = 1000 - raw_step; but the
+            # sampling scheduler here already stores post-shift `timesteps`
+            # of length num_steps, so we call the wrapper with a synthetic
+            # timestep_id that indexes into scheduler.timesteps directly
+            # (real_score.forward uses `self.scheduler.timesteps[timestep_id]`
+            # on the *WanDiffusionWrapper* scheduler -- which has length
+            # 1000 -- so we need to convert our sampling timestep into that
+            # frame of reference first).
+            cur_t = sampling_scheduler.timesteps[i]
+            # Find nearest index in the *training* 1000-step grid used by
+            # real_score.scheduler.timesteps.
+            training_ts = real_score_inner.scheduler.timesteps.to(self.device)
+            tid_scalar = torch.argmin((training_ts - cur_t).abs())
+            timestep_id_b = tid_scalar.reshape(1, 1).repeat(latents.shape[0], num_frame).to(torch.long)
+
+            flow_pred_cond, _ = real_score(
+                noisy_image_or_video=latents,
+                conditional_dict=conditional_dict,
+                timestep_id=timestep_id_b,
+                y=y,
+            )
+            flow_pred_uncond, _ = real_score(
+                noisy_image_or_video=latents,
+                conditional_dict=unconditional_dict,
+                timestep_id=timestep_id_b,
+                y=y,
+            )
+            flow_pred = flow_pred_uncond + guidance_scale * (flow_pred_cond - flow_pred_uncond)
+
+            # Euler step on the sampling scheduler's sigma grid.
+            sigma = sampling_scheduler.sigmas[i].reshape(1, 1, 1, 1)
+            if i + 1 < len(sampling_scheduler.sigmas):
+                sigma_next = sampling_scheduler.sigmas[i + 1].reshape(1, 1, 1, 1)
+            else:
+                sigma_next = torch.zeros_like(sigma)
+            latents_flat = latents.flatten(0, 1)
+            flow_flat = flow_pred.flatten(0, 1)
+            latents_flat = latents_flat + flow_flat * (sigma_next - sigma)
+            latents = latents_flat.unflatten(0, latents.shape[:2]).to(torch.bfloat16)
+
+        return latents
 
     def generate_video(self, pipeline, prompts, image=None):
         batch_size = len(prompts)
@@ -685,6 +901,12 @@ class Trainer:
                     for key, value in wandb_loss_dict.items():
                         self.writer.add_scalar(f"train/{key}", value, self.step)
 
+                if self.wandb_enabled and wandb is not None:
+                    try:
+                        wandb.log({f"train/{k}": v for k, v in wandb_loss_dict.items()}, step=self.step)
+                    except Exception as e:
+                        print(f"[wandb] failed to log train scalars: {e}")
+
                 # Keep the tqdm postfix short: just the two losses that are
                 # always present every step.
                 postfix = {
@@ -707,6 +929,11 @@ class Trainer:
                     if self.writer is not None:
                         self.writer.add_scalar(
                             "train/per_iteration_time", iter_time, self.step)
+                    if self.wandb_enabled and wandb is not None:
+                        try:
+                            wandb.log({"train/per_iteration_time": iter_time}, step=self.step)
+                        except Exception as e:
+                            print(f"[wandb] failed to log iter time: {e}")
                     postfix["s/it"] = f"{iter_time:.1f}"
                     self.previous_time = current_time
 
@@ -715,3 +942,9 @@ class Trainer:
 
         if pbar is not None:
             pbar.close()
+
+        if self.wandb_enabled and wandb is not None:
+            try:
+                wandb.finish()
+            except Exception as e:
+                print(f"[wandb] finish() failed: {e}")

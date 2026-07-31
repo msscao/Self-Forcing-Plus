@@ -316,8 +316,37 @@ class WanDiffusionWrapper(torch.nn.Module):
         patch_size = self.model.patch_size
         return num_frame * (h // patch_size[1]) * (w // patch_size[2])
 
-    def enable_gradient_checkpointing(self) -> None:
-        self.model.gradient_checkpointing = True
+    def enable_gradient_checkpointing(self, ratio: float = 1.0) -> None:
+        """
+        Enable activation checkpointing on the underlying transformer.
+
+        Args:
+            ratio: fraction of transformer blocks to checkpoint, in (0, 1].
+                - 1.0 (default): checkpoint every block -- identical to the
+                  original all-or-nothing behavior.
+                - e.g. 0.5: only ~half of the blocks (evenly spaced across
+                  the network) are checkpointed; the rest run as plain
+                  forward and keep their activations in memory. This trades
+                  some of the memory savings back for backward speed,
+                  since un-checkpointed blocks don't need to be
+                  recomputed during backward.
+                - 0.0: disables checkpointing entirely (same as never
+                  calling this method).
+        """
+        self.model.gradient_checkpointing = ratio > 0.0
+
+        num_layers = len(self.model.blocks)
+        if ratio >= 1.0:
+            checkpoint_block_ids = None  # None == "checkpoint all", fast path
+        elif ratio <= 0.0:
+            checkpoint_block_ids = set()
+        else:
+            n_checkpoint = max(1, round(num_layers * ratio))
+            step = num_layers / n_checkpoint
+            # Evenly spaced indices across the network, e.g. ratio=0.5 on
+            # 40 layers -> blocks {0, 2, 4, ..., 38} are checkpointed.
+            checkpoint_block_ids = {int(i * step) for i in range(n_checkpoint)}
+        self.model.gradient_checkpointing_block_ids = checkpoint_block_ids
 
     def adding_cls_branch(self, atten_dim=1536, num_class=4, time_embed_dim=0) -> None:
         # NOTE: This is hard coded for WAN2.1-T2V-1.3B for now!!!!!!!!!!!!!!!!!!!!

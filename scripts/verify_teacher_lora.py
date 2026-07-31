@@ -31,7 +31,7 @@ from safetensors.torch import load_file
 import imageio
 from tqdm import tqdm
 
-os.environ.setdefault("WAN_MODELS_ROOT", "/group/40006/jinggcao/model_cache/Videomodel")
+os.environ.setdefault("WAN_MODELS_ROOT", "/efs/jinggcao/model_cache")
 
 from utils.wan_wrapper import WanDiffusionWrapper, WanTextEncoder, WanVAEWrapper  # noqa: E402
 from utils.lora_merge import merge_lora_into_model as apply_lora_inplace  # noqa: E402

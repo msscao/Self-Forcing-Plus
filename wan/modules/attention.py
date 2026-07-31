@@ -8,18 +8,29 @@ try:
         if not torch.cuda.is_available():
             return False
         device_name = torch.cuda.get_device_name(0).lower()
-        return "h100" in device_name or "hopper" in device_name
-    FLASH_ATTN_3_AVAILABLE = is_hopper_gpu()
+        # H100 / H200 are both Hopper (sm_90); include H200 explicitly since
+        # the vendor name doesn't contain "h100"/"hopper".
+        return "h100" in device_name or "h200" in device_name or "hopper" in device_name
+    _FLASH_ATTN_3_INSTALLED = is_hopper_gpu()
 except ModuleNotFoundError:
-    FLASH_ATTN_3_AVAILABLE = False
+    _FLASH_ATTN_3_INSTALLED = False
+
+# NOTE: newer `flash-attn-3` releases (the real Dao-AILab FA3 package,
+# installed via `pip install flash-attn-3 --index-url
+# https://download.pytorch.org/whl/cu128`) changed
+# `flash_attn_varlen_func`'s return value: it now returns a plain output
+# tensor (not a tuple) unless `return_attn_probs=True` is passed. The
+# `[0]` indexing below assumes the old tuple-returning API and, on the new
+# API, incorrectly slices batch dim 0 instead of unpacking a tuple -- this
+# was the root cause of the earlier "unflatten: sizes don't multiply up"
+# crash. Fixed below by not indexing with `[0]`.
+FLASH_ATTN_3_AVAILABLE = _FLASH_ATTN_3_INSTALLED
 
 try:
     import flash_attn
     FLASH_ATTN_2_AVAILABLE = True
 except ModuleNotFoundError:
     FLASH_ATTN_2_AVAILABLE = False
-
-# FLASH_ATTN_3_AVAILABLE = False
 
 import warnings
 
@@ -101,7 +112,7 @@ def flash_attention(
     # apply attention
     if (version is None or version == 3) and FLASH_ATTN_3_AVAILABLE:
         # Note: dropout_p, window_size are not supported in FA3 now.
-        x = flash_attn_interface.flash_attn_varlen_func(
+        out = flash_attn_interface.flash_attn_varlen_func(
             q=q,
             k=k,
             v=v,
@@ -113,7 +124,13 @@ def flash_attention(
             max_seqlen_k=lk,
             softmax_scale=softmax_scale,
             causal=causal,
-            deterministic=deterministic)[0].unflatten(0, (b, lq))
+            deterministic=deterministic)
+        # Newer flash-attn-3 returns a plain tensor by default
+        # (return_attn_probs=False); older versions returned a
+        # (out, softmax_lse, ...) tuple. Handle both.
+        if isinstance(out, (tuple, list)):
+            out = out[0]
+        x = out.unflatten(0, (b, lq))
     else:
         assert FLASH_ATTN_2_AVAILABLE
         x = flash_attn.flash_attn_varlen_func(

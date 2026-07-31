@@ -46,3 +46,12 @@ preview_sample_index: 0
 preview_num_frames: 21
 preview_height: 480
 preview_width: 832
+
+# Fraction of transformer blocks to activation-checkpoint (only used when
+# gradient_checkpointing: true). 1.0 (default) checkpoints every block --
+# identical to the original behavior. Lower it (e.g. 0.5) to only
+# checkpoint an evenly-spaced subset of blocks: the un-checkpointed blocks
+# skip the backward recomputation (faster) at the cost of holding their
+# activations in memory a bit longer (more peak memory). Tune this down
+# from 1.0 only if you have GPU memory headroom to spare for speed.
+gradient_checkpointing_ratio: 1.0

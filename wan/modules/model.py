@@ -603,11 +603,21 @@ class WanModel(ModelMixin, ConfigMixin):
         self.init_weights()
 
         self.gradient_checkpointing = False
+        # None means "checkpoint every block" (legacy/default behavior).
+        # Set via WanDiffusionWrapper.enable_gradient_checkpointing(ratio=...)
+        # to a set of block indices to only checkpoint a subset of layers.
+        self.gradient_checkpointing_block_ids = None
 
     def _set_gradient_checkpointing(self, module, value=False):
         if hasattr(module, "gradient_checkpointing"):
             module.gradient_checkpointing = value
         # self.gradient_checkpointing = value
+
+    def _should_checkpoint_block(self, block_index: int) -> bool:
+        if not (torch.is_grad_enabled() and self.gradient_checkpointing):
+            return False
+        checkpoint_ids = self.gradient_checkpointing_block_ids
+        return checkpoint_ids is None or block_index in checkpoint_ids
 
     def forward(
         self,
@@ -717,7 +727,7 @@ class WanModel(ModelMixin, ConfigMixin):
 
         gan_idx = 0
         for ii, block in enumerate(self.blocks):
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
+            if self._should_checkpoint_block(ii):
                 x = torch.utils.checkpoint.checkpoint(
                     create_custom_forward(block),
                     x, **kwargs,
@@ -831,8 +841,8 @@ class WanModel(ModelMixin, ConfigMixin):
             return custom_forward
 
         # TODO: Tune the number of blocks for feature extraction
-        for block in self.blocks[:16]:
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
+        for ii, block in enumerate(self.blocks[:16]):
+            if self._should_checkpoint_block(ii):
                 x = torch.utils.checkpoint.checkpoint(
                     create_custom_forward(block),
                     x, **kwargs,

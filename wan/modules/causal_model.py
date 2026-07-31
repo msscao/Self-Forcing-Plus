@@ -493,6 +493,10 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         self.init_weights()
 
         self.gradient_checkpointing = False
+        # None means "checkpoint every block" (legacy/default behavior).
+        # Set via WanDiffusionWrapper.enable_gradient_checkpointing(ratio=...)
+        # to a set of block indices to only checkpoint a subset of layers.
+        self.gradient_checkpointing_block_ids = None
 
         self.block_mask = None
 
@@ -501,6 +505,12 @@ class CausalWanModel(ModelMixin, ConfigMixin):
 
     def _set_gradient_checkpointing(self, module, value=False):
         self.gradient_checkpointing = value
+
+    def _should_checkpoint_block(self, block_index: int) -> bool:
+        if not (torch.is_grad_enabled() and self.gradient_checkpointing):
+            return False
+        checkpoint_ids = self.gradient_checkpointing_block_ids
+        return checkpoint_ids is None or block_index in checkpoint_ids
 
     @staticmethod
     def _prepare_blockwise_causal_attn_mask(
@@ -810,7 +820,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             return custom_forward
 
         for block_index, block in enumerate(self.blocks):
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
+            if self._should_checkpoint_block(block_index):
                 kwargs.update(
                     {
                         "kv_cache": kv_cache[block_index],
@@ -978,8 +988,8 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                 return module(*inputs, **kwargs)
             return custom_forward
 
-        for block in self.blocks:
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
+        for ii, block in enumerate(self.blocks):
+            if self._should_checkpoint_block(ii):
                 x = torch.utils.checkpoint.checkpoint(
                     create_custom_forward(block),
                     x, **kwargs,

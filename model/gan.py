@@ -32,8 +32,9 @@ class GAN(SelfForcingModel):
         if self.independent_first_frame:
             self.generator.model.independent_first_frame = True
         if args.gradient_checkpointing:
-            self.generator.enable_gradient_checkpointing()
-            self.fake_score.enable_gradient_checkpointing()
+            checkpoint_ratio = getattr(args, "gradient_checkpointing_ratio", 1.0)
+            self.generator.enable_gradient_checkpointing(ratio=checkpoint_ratio)
+            self.fake_score.enable_gradient_checkpointing(ratio=checkpoint_ratio)
 
         # this will be init later with fsdp-wrapped modules
         self.inference_pipeline: SelfForcingTrainingPipeline = None

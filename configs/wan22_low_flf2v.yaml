@@ -10,7 +10,7 @@ fake_name: Wan2.2-I2V-A14B/low_noise_model
 generator_name: Wan2.2-I2V-A14B/low_noise_model
 generator_type: bidirectional
 high_noise_name: Wan2.2-I2V-A14B/high_noise_model
-high_noise_distill_ckpt: Wan2.2-I2V-A14B/distill_models/high_noise_model/distill_model.safetensors
+high_noise_distill_ckpt: /efs/jinggcao/code/Self-Forcing-Plus/logs/wan22_high_flf2v_v2/lora/distill_high_cj700_v4_lora.safetensors
 text_encoder_fsdp_wrap_strategy: size
 image_encoder_fsdp_wrap_strategy: size
 text_encoder_cpu_offload: true
