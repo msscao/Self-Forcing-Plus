@@ -1,4 +1,4 @@
 /logs
 *.logs
 /input
-*.input
+*.input/input.zip
